@@ -1,0 +1,234 @@
+name: 在线编译 TYFZA1 2.5G 固件 (OpenWrt / RTL9617C)
+
+# ============================================================================
+# 在线编译天翼/铂顿 TYFZA1 2.5G 网口版固件 —— OpenWrt 版
+# 源码: https://github.com/lyq1996/rtl9617c-openwrt  (refactor, Linux 6.18)
+#
+# 本工作流与旧的 build.yml (ImmortalWrt 版) 完全隔离、互不影响：
+#   - 源码目录: source-openwrt   (旧版为 source)
+#   - 缓存 key:  tyfza1-openwrt-dl-*  (旧版为 tyfza1-dl-*)
+#   - 并发组:    tyfza1-openwrt-build-*  (旧版为 tyfza1-build-*)
+#   - 产物名:    tyfza1-openwrt-firmware  (旧版为 tyfza1-firmware)
+#   - tag 触发:  ow-v* 前缀  (旧版为 v*)，避免同一 tag 触发两套编译
+#
+# 触发方式:
+#   1) Actions 页面手动 Run workflow（可自定义机型/附加包/Release 标签）
+#   2) git push 一个 ow-v* 标签自动编译并发布 Release
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: '目标机型 profile（默认 tianyi_tyfza1_2p5g）'
+        required: true
+        default: 'tianyi_tyfza1_2p5g'
+        type: choice
+        options:
+          - tianyi_tyfza1_2p5g
+          - youhua_pt1500_h10_2p5g
+          - youhua_pt1500_h01_2p5g
+      config_file:
+        description: '编译配置 seed 文件（仓库内路径）'
+        required: false
+        default: 'configs/tyfza1-2p5g-openwrt.config'
+      extra_packages:
+        description: '附加软件包（空格分隔，如 "luci-app-ttyd htop"；留空则不加）'
+        required: false
+        default: ''
+      release_tag:
+        description: 'Release 标签（如 ow-v1.0.0；留空则只上传 Artifacts，不发 Release）'
+        required: false
+        default: ''
+  push:
+    tags:
+      - 'ow-v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tyfza1-openwrt-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 编译固件 (OpenWrt)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      SOURCE_REPO: https://github.com/lyq1996/rtl9617c-openwrt.git
+      SOURCE_BRANCH: refactor
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: 检出编译工程
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 确定构建参数
+        id: params
+        run: |
+          PROFILE="${{ inputs.profile || 'tianyi_tyfza1_2p5g' }}"
+          CFG="${{ inputs.config_file || 'configs/tyfza1-2p5g-openwrt.config' }}"
+          EXTRA="${{ inputs.extra_packages || '' }}"
+          TAG="${{ inputs.release_tag || '' }}"
+          # push tag 触发时 github.ref_name 就是 ow-v* 标签
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "profile=$PROFILE"   >> "$GITHUB_OUTPUT"
+          echo "config=$CFG"        >> "$GITHUB_OUTPUT"
+          echo "extra=$EXTRA"       >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG"           >> "$GITHUB_OUTPUT"
+          echo "===== 构建参数 (OpenWrt 版) ====="
+          echo "机型: $PROFILE"
+          echo "配置: $CFG"
+          echo "附加包: ${EXTRA:-（无）}"
+          echo "标签: $TAG"
+
+      - name: 安装编译依赖
+        run: bash scripts/setup-deps-openwrt.sh
+
+      - name: 准备 Rust 交叉编译工具链
+        run: |
+          # openwrt-fttr 等 Rust 包需要 aarch64-unknown-linux-musl（如通过附加包启用）
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-unknown-linux-musl
+          rustc --version
+          clang-18 --version | head -1
+
+      - name: 拉取 OpenWrt 源码
+        run: |
+          git clone --depth 1 --single-branch -b "$SOURCE_BRANCH" \
+            "$SOURCE_REPO" source-openwrt
+          echo "源码 commit: $(git -C source-openwrt rev-parse HEAD)"
+
+      - name: 更新并安装 feeds
+        run: |
+          cd source-openwrt
+          # git.openwrt.org / GitHub 偶发不可达，带重试逐个更新 feed（新版含 kenzok8）
+          git config --global http.lowSpeedLimit 0
+          git config --global http.lowSpeedTime 999
+          for f in packages luci routing telephony video kenzok8 rtl9617c; do
+            ok=0
+            for i in 1 2 3; do
+              if ./scripts/feeds update "$f"; then ok=1; break; fi
+              echo "::warning::feed $f 第 $i 次更新失败，重试 ..."
+              sleep 3
+            done
+            [ "$ok" -eq 1 ] || { echo "::error::feed $f 更新失败"; exit 1; }
+          done
+          ./scripts/feeds install -a
+          # 新版源码不带 apply-luci-patches.sh，仅做存在性判断（兼容未来更新）
+          if [ -x feeds/rtl9617c/apply-luci-patches.sh ]; then
+            echo "应用 LuCI 补丁 ..."
+            ./feeds/rtl9617c/apply-luci-patches.sh || echo "::warning::LuCI 补丁应用失败，忽略继续"
+          fi
+
+      - name: 缓存下载目录
+        uses: actions/cache@v4
+        with:
+          path: source-openwrt/dl
+          key: tyfza1-openwrt-dl-${{ runner.os }}-${{ hashFiles('source-openwrt/feeds.conf.default') }}
+          restore-keys: tyfza1-openwrt-dl-${{ runner.os }}-
+
+      - name: 应用编译配置
+        run: |
+          set -e
+          cd source-openwrt
+          cp "../${{ steps.params.outputs.config }}" .config
+          # 若手动切换了机型，改写机型选择符号
+          PROFILE="${{ steps.params.outputs.profile }}"
+          if [ "$PROFILE" != "tianyi_tyfza1_2p5g" ]; then
+            sed -i 's/CONFIG_TARGET_rtl9617c_generic_DEVICE_tianyi_tyfza1_2p5g=y//' .config
+            echo "CONFIG_TARGET_rtl9617c_generic_DEVICE_${PROFILE}=y" >> .config
+          fi
+          # 附加软件包
+          EXTRA="${{ steps.params.outputs.extra }}"
+          if [ -n "$EXTRA" ]; then
+            for p in $EXTRA; do
+              echo "CONFIG_PACKAGE_${p}=y" >> .config
+            done
+          fi
+          make defconfig
+          echo "===== 关键配置确认 ====="
+          grep -E '^CONFIG_TARGET_rtl9617c_generic_DEVICE_.*=y|^CONFIG_TARGET_PROFILE' .config
+          # 校验机型确实被选中，防止 defconfig 回落到默认机型
+          grep -q "CONFIG_TARGET_rtl9617c_generic_DEVICE_${PROFILE}=y" .config \
+            || { echo "::error::机型 $PROFILE 未被选中，请检查 config seed"; exit 1; }
+
+      - name: 预下载源码包
+        run: |
+          cd source-openwrt
+          make download -j8
+          # 清理不完整的小文件，失败则重试一次
+          find dl -size -1024c -exec ls -l {} \; 2>/dev/null || true
+          find dl -size -1024c -exec rm -f {} \; 2>/dev/null || true
+          make download -j8
+
+      - name: 编译固件
+        run: |
+          cd source-openwrt
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          JOBS=$(nproc)
+          echo "使用 $JOBS 线程编译 ..."
+          make -j"$JOBS" || make -j1 V=s
+
+      - name: 收集固件产物
+        id: fw
+        run: |
+          set -e
+          mkdir -p artifacts-openwrt
+          FW=$(find source-openwrt/bin/targets/rtl9617c/generic -name '*-sysupgrade.itb' -type f | head -1)
+          if [ -z "$FW" ]; then
+            echo "::error::未找到 sysupgrade.itb 固件，编译可能失败"
+            find source-openwrt/bin -type f 2>/dev/null | head -50
+            exit 1
+          fi
+          cp "$FW" artifacts-openwrt/
+          cd artifacts-openwrt
+          sha256sum *.itb > SHA256SUMS
+          ls -lh
+          echo "firmware=$(basename "$FW")" >> "$GITHUB_OUTPUT"
+
+      - name: 上传 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tyfza1-openwrt-firmware
+          path: artifacts-openwrt/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 生成 Release 说明
+        if: startsWith(steps.params.outputs.tag, 'ow-v')
+        run: |
+          cat > artifacts-openwrt/RELEASE_NOTES.md << 'EOF'
+          ## TYFZA1 2.5G 固件 (OpenWrt / RTL9617C, Linux 6.18)
+
+          源码: lyq1996/rtl9617c-openwrt (refactor)
+          机型: tianyi_tyfza1_2p5g (1x2.5G + 3x1G, Wi-Fi 6, USB 3.0)
+
+          ### 刷机前必读
+          1. 先备份原厂分区（MAC / PON SN / Wi-Fi 与 BOSA 校准 / FTTR FPGA 密钥）。
+          2. 进 U-Boot 恢复页必须插普通千兆 LAN 口（当前 U-Boot 不支持 2.5G 口）。
+          3. 需先用 lyq1996 的迁移工具刷入对应 U-Boot，并用 rtl9617c-factory
+             生成本机专属 factory.bin，再刷本 sysupgrade.itb。
+
+          详见项目 README-OPENWRT.md 与恩山总帖: https://www.right.com.cn/forum/thread-8500456-1-1.html
+          EOF
+
+      - name: 发布 Release
+        if: startsWith(steps.params.outputs.tag, 'ow-v')
+        run: |
+          set -e
+          TAG="${{ steps.params.outputs.tag }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" \
+              --notes-file artifacts-openwrt/RELEASE_NOTES.md
+          fi
+          gh release upload "$TAG" \
+            artifacts-openwrt/*.itb artifacts-openwrt/SHA256SUMS \
+            --clobber
+          echo "::notice::固件已发布到 Release $TAG"
