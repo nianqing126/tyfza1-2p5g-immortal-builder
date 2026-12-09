@@ -1,0 +1,306 @@
+name: 定时在线编译 TYFZA1 2.5G 固件 (ImmortalWrt / RTL9617C)
+
+# ============================================================================
+# 在线编译天翼/铂顿 TYFZA1 2.5G 网口版固件
+# 源码: https://github.com/crysister/rtl9617c-immortalwrt  (master, Linux 6.18)
+# 参考: https://www.right.com.cn/forum/thread-8500456-1-1.html
+#
+# 触发方式:
+#   1) Actions 页面手动 Run workflow（可自定义机型/附加包/Release 标签）
+#   2) git push 一个 v* 标签自动编译并发布 Release
+#   3) 每天 06:00（北京时间）定时编译并自动发布，版本号自动累加
+# ============================================================================
+
+on:
+  schedule:
+    # 每天 06:00 北京时间（UTC+8）→ GitHub cron 用 UTC，即前一日 22:00 UTC
+    - cron: '0 22 * * *'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: '目标机型 profile（默认 tianyi_tyfza1_2p5g）'
+        required: true
+        default: 'tianyi_tyfza1_2p5g'
+        type: choice
+        options:
+          - tianyi_tyfza1_2p5g
+          - youhua_pt1500_h10_2p5g
+          - youhua_pt1500_h01_2p5g
+      config_file:
+        description: '编译配置 seed 文件（仓库内路径）'
+        required: false
+        default: 'configs/tyfza1-2p5g.config'
+      extra_packages:
+        description: '附加软件包（空格分隔，如 "luci-app-ttyd htop"；留空则不加）'
+        required: false
+        default: ''
+      release_tag:
+        description: 'Release 标签（如 v1.0.0；留空则只上传 Artifacts，不发 Release）'
+        required: false
+        default: ''
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tyfza1-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 编译固件
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      SOURCE_REPO: https://github.com/crysister/rtl9617c-immortalwrt.git
+      SOURCE_BRANCH: master
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: 检出编译工程
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 确定构建参数
+        id: params
+        run: |
+          PROFILE="${{ inputs.profile || 'tianyi_tyfza1_2p5g' }}"
+          CFG="${{ inputs.config_file || 'configs/tyfza1-2p5g.config' }}"
+          EXTRA="${{ inputs.extra_packages || '' }}"
+          TAG="${{ inputs.release_tag || github.ref_name }}"
+          EVENT="${{ github.event_name }}"
+          # push tag 触发时 github.ref_name 就是 v* 标签
+          if [[ "$EVENT" == "push" ]]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          # 定时触发：自动检测已有 Release，版本号 patch 位 +1
+          if [[ "$EVENT" == "schedule" ]]; then
+            LAST=$(gh release list --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null \
+                   | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+            if [ -z "$LAST" ]; then
+              TAG="v1.0.0"
+            else
+              IFS='.' read -r MAJ MIN PAT <<< "${LAST#v}"
+              TAG="v${MAJ}.${MIN}.$((PAT + 1))"
+            fi
+            echo "::notice::定时构建，基于上一版本 ${LAST:-（无）}，本次版本号 ${TAG}"
+          fi
+          echo "profile=$PROFILE"   >> "$GITHUB_OUTPUT"
+          echo "config=$CFG"        >> "$GITHUB_OUTPUT"
+          echo "extra=$EXTRA"       >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG"           >> "$GITHUB_OUTPUT"
+          echo "===== 构建参数 ====="
+          echo "触发方式: $EVENT"
+          echo "机型: $PROFILE"
+          echo "配置: $CFG"
+          echo "附加包: ${EXTRA:-（无）}"
+          echo "标签: $TAG"
+
+      - name: 安装编译依赖
+        run: bash scripts/setup-deps.sh
+
+      - name: 准备 Rust 交叉编译工具链
+        run: |
+          # pon-omcid / openwrt-fttr (Rust 包) 需要 aarch64-unknown-linux-musl
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-unknown-linux-musl
+          rustc --version
+          echo "LLVM:"
+          clang-18 --version | head -1
+
+      - name: 拉取 ImmortalWrt 源码
+        run: |
+          git clone --depth 1 --single-branch -b "$SOURCE_BRANCH" \
+            "$SOURCE_REPO" source
+          echo "源码 commit: $(git -C source rev-parse HEAD)"
+
+      - name: 更新并安装 feeds
+        run: |
+          cd source
+          # GitHub 偶发 502，带重试逐个更新 feed，保证健壮性
+          for f in packages luci routing telephony video rtl9617c; do
+            ok=0
+            for i in 1 2 3; do
+              if ./scripts/feeds update "$f"; then ok=1; break; fi
+              echo "::warning::feed $f 第 $i 次更新失败，重试 ..."
+              sleep 3
+            done
+            [ "$ok" -eq 1 ] || { echo "::error::feed $f 更新失败"; exit 1; }
+          done
+          ./scripts/feeds install -a
+          # 可选：LuCI 首页显示 SoC 温度与 TRNG 熵源（源码随 feed 提供）
+          if [ -x feeds/rtl9617c/apply-luci-patches.sh ]; then
+            echo "应用 LuCI 补丁 ..."
+            ./feeds/rtl9617c/apply-luci-patches.sh || echo "::warning::LuCI 补丁应用失败，忽略继续"
+          fi
+
+      - name: 缓存下载目录
+        uses: actions/cache@v4
+        with:
+          path: source/dl
+          key: tyfza1-dl-${{ runner.os }}-${{ hashFiles('source/feeds.conf.default') }}
+          restore-keys: tyfza1-dl-${{ runner.os }}-
+
+      - name: 应用编译配置
+        run: |
+          set -e
+          cd source
+          cp "../${{ steps.params.outputs.config }}" .config
+          # 若手动切换了机型，改写机型选择符号
+          PROFILE="${{ steps.params.outputs.profile }}"
+          if [ "$PROFILE" != "tianyi_tyfza1_2p5g" ]; then
+            sed -i 's/CONFIG_TARGET_rtl9617c_generic_DEVICE_tianyi_tyfza1_2p5g=y//' .config
+            echo "CONFIG_TARGET_rtl9617c_generic_DEVICE_${PROFILE}=y" >> .config
+          fi
+          # 附加软件包
+          EXTRA="${{ steps.params.outputs.extra }}"
+          if [ -n "$EXTRA" ]; then
+            for p in $EXTRA; do
+              echo "CONFIG_PACKAGE_${p}=y" >> .config
+            done
+          fi
+          make defconfig
+          echo "===== 关键配置确认 ====="
+          grep -E '^CONFIG_TARGET_rtl9617c_generic_DEVICE_.*=y|^CONFIG_TARGET_PROFILE' .config
+          # 校验机型确实被选中，防止 defconfig 回落到默认机型
+          grep -q "CONFIG_TARGET_rtl9617c_generic_DEVICE_${PROFILE}=y" .config \
+            || { echo "::error::机型 $PROFILE 未被选中，请检查 config seed"; exit 1; }
+          # 校验中文语言开关（2026-12-07 上游重构后语言包不再内置）
+          # 语言包 luci-i18n-*-zh-cn 是 HIDDEN 包，不会写进 .config，
+          # 它由 CONFIG_LUCI_LANG_zh_Hans 统一控制，故校验这个开关。
+          grep -q "CONFIG_LUCI_LANG_zh_Hans=y" .config \
+            || { echo "::error::中文语言开关 LUCI_LANG_zh_Hans 未被选中，固件将只有英文，请在 config seed 中写入 CONFIG_LUCI_LANG_zh_Hans=y"; exit 1; }
+          echo "中文语言开关已确认被选中，语言包将随 DEFAULT 自动纳入"
+
+      - name: 预置 LuCI 默认语言为中文
+        run: |
+          cd source
+          # 写入完整的 /etc/config/luci（含 resourcebase / ubuspath / sauth 等
+          # 前端必需字段），只把 lang 改为 zh-cn、mediaurlbase 指向 argon。
+          # 注意：必须写"完整"配置，只写 lang 两行会导致 LuCI 卡在"加载视图中"。
+          mkdir -p files/etc/config
+          cat > files/etc/config/luci <<'LUCIEOF'
+          config core 'main'
+          	option lang 'zh-cn'
+          	option mediaurlbase '/luci-static/argon'
+          	option resourcebase '/luci-static/resources'
+          	option ubuspath '/ubus/'
+          	option pollinterval '5'
+
+          config internal 'languages'
+
+          config internal 'sauth'
+          	option sessionpath '/tmp/luci-sessions'
+          	option sessiontime '3600'
+
+          config internal 'ccache'
+          	option enable '1'
+
+          config internal 'themes'
+
+          config internal 'apply'
+          	option rollback '90'
+          	option holdoff '4'
+          	option timeout '5'
+          	option display '1.5'
+          LUCIEOF
+          echo "===== /etc/config/luci ====="
+          cat -A files/etc/config/luci
+
+      - name: 预置 apk 软件源
+        run: |
+          cd source
+          # 默认 distfeeds 指向 downloads.immortalwrt.org/snapshots，
+          # 其中 targets/rtl9617c 机型目录与 video feed 均返回 404，
+          # 会导致固件里 apk update 失败。这里固定为实测可达的通用源。
+          mkdir -p files/etc/apk/repositories.d
+          cat > files/etc/apk/repositories.d/distfeeds.list <<'APKEOF'
+          # ImmortalWrt mirror (Nanjing University), aarch64_cortex-a53.
+          # Backup mirror: https://mirrors.pku.edu.cn/immortalwrt/
+          # Device-specific (targets/rtl9617c) and video feeds return 404, excluded.
+          https://mirror.nju.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/base/packages.adb
+          https://mirror.nju.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/luci/packages.adb
+          https://mirror.nju.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/packages/packages.adb
+          https://mirror.nju.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/routing/packages.adb
+          https://mirror.nju.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/telephony/packages.adb
+          APKEOF
+          echo "===== distfeeds.list ====="
+          cat files/etc/apk/repositories.d/distfeeds.list
+
+      - name: 预下载源码包
+        run: |
+          cd source
+          make download -j8
+          # 清理不完整的小文件，失败则重试一次
+          find dl -size -1024c -exec ls -l {} \; 2>/dev/null || true
+          find dl -size -1024c -exec rm -f {} \; 2>/dev/null || true
+          make download -j8
+
+      - name: 编译固件
+        run: |
+          cd source
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          JOBS=$(nproc)
+          echo "使用 $JOBS 线程编译 ..."
+          make -j"$JOBS" || make -j1 V=s
+
+      - name: 收集固件产物
+        id: fw
+        run: |
+          set -e
+          mkdir -p artifacts
+          FW=$(find source/bin/targets/rtl9617c/generic -name '*-sysupgrade.itb' -type f | head -1)
+          if [ -z "$FW" ]; then
+            echo "::error::未找到 sysupgrade.itb 固件，编译可能失败"
+            find source/bin -type f 2>/dev/null | head -50
+            exit 1
+          fi
+          cp "$FW" artifacts/
+          cd artifacts
+          sha256sum *.itb > SHA256SUMS
+          ls -lh
+          echo "firmware=$(basename "$FW")" >> "$GITHUB_OUTPUT"
+
+      - name: 上传 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tyfza1-firmware
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 生成 Release 说明
+        if: startsWith(steps.params.outputs.tag, 'v')
+        run: |
+          cat > artifacts/RELEASE_NOTES.md << 'EOF'
+          ## TYFZA1 2.5G 固件 (ImmortalWrt / RTL9617C, Linux 6.18)
+
+          源码: crysister/rtl9617c-immortalwrt
+          机型: tianyi_tyfza1_2p5g (1x2.5G + 3x1G, Wi-Fi 6, USB 3.0)
+
+          ### 刷机前必读
+          1. 先备份原厂分区（MAC / PON SN / Wi-Fi 与 BOSA 校准 / FTTR FPGA 密钥）。
+          2. 进 U-Boot 恢复页必须插普通千兆 LAN 口（当前 U-Boot 不支持 2.5G 口）。
+          3. 需先用 lyq1996 的迁移工具刷入对应 U-Boot，并用 rtl9617c-factory
+             生成本机专属 factory.bin，再刷本 sysupgrade.itb。
+
+          详见项目 README 与恩山总帖: https://www.right.com.cn/forum/thread-8500456-1-1.html
+          EOF
+
+      - name: 发布 Release
+        if: startsWith(steps.params.outputs.tag, 'v')
+        run: |
+          set -e
+          TAG="${{ steps.params.outputs.tag }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" \
+              --notes-file artifacts/RELEASE_NOTES.md
+          fi
+          gh release upload "$TAG" \
+            artifacts/*.itb artifacts/SHA256SUMS \
+            --clobber
+          echo "::notice::固件已发布到 Release $TAG"
