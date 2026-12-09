@@ -151,6 +151,24 @@ jobs:
           # 校验机型确实被选中，防止 defconfig 回落到默认机型
           grep -q "CONFIG_TARGET_rtl9617c_generic_DEVICE_${PROFILE}=y" .config \
             || { echo "::error::机型 $PROFILE 未被选中，请检查 config seed"; exit 1; }
+          # 校验中文语言包确实被选中（2026-12-07 上游重构后不再内置，必须由 seed 声明）
+          grep -q "CONFIG_PACKAGE_luci-i18n-base-zh-cn=y" .config \
+            || { echo "::error::中文语言包 luci-i18n-base-zh-cn 未被选中，固件将只有英文，请检查 config seed"; exit 1; }
+          echo "中文语言包已确认被选中"
+
+      - name: 预置 LuCI 默认语言为中文
+        run: |
+          cd source
+          # files/ 目录会在编译时覆盖进 rootfs，设默认 lang 为 zh-cn，
+          # 这样首次打开管理页就是中文，无需在界面里手动切换。
+          # 下面用 printf 逐行写入，避免 heredoc 在 YAML 里的缩进问题。
+          mkdir -p files/etc/config
+          printf '%s\n' \
+            "config core 'main'" \
+            "	option lang 'zh-cn'" \
+            > files/etc/config/luci
+          echo "===== /etc/config/luci ====="
+          cat -A files/etc/config/luci
 
       - name: 预下载源码包
         run: |
