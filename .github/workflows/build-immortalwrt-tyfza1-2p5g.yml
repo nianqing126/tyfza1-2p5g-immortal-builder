@@ -161,20 +161,57 @@ jobs:
       - name: 预置 LuCI 默认语言为中文
         run: |
           cd source
-          # 关键：绝不能直接写 files/etc/config/luci 覆盖系统默认配置！
-          # 默认 luci 配置含 resourcebase / ubuspath / sauth 等前端必需字段，
-          # 若被只有 lang 的文件覆盖，LuCI 会一直卡在"加载视图中"。
-          # 正确做法：用 uci-defaults 脚本，首次启动时只改 lang，其他字段保持默认。
-          mkdir -p files/etc/uci-defaults
-          printf '%s\n' \
-            '#!/bin/sh' \
-            "uci -q set luci.main.lang='zh-cn'" \
-            'uci commit luci' \
-            'exit 0' \
-            > files/etc/uci-defaults/99-luci-lang-zh-cn
-          chmod +x files/etc/uci-defaults/99-luci-lang-zh-cn
-          echo "===== uci-defaults 脚本 ====="
-          cat files/etc/uci-defaults/99-luci-lang-zh-cn
+          # 写入完整的 /etc/config/luci（含 resourcebase / ubuspath / sauth 等
+          # 前端必需字段），只把 lang 改为 zh-cn、mediaurlbase 指向 argon。
+          # 注意：必须写"完整"配置，只写 lang 两行会导致 LuCI 卡在"加载视图中"。
+          mkdir -p files/etc/config
+          cat > files/etc/config/luci <<'LUCIEOF'
+          config core 'main'
+          	option lang 'zh-cn'
+          	option mediaurlbase '/luci-static/argon'
+          	option resourcebase '/luci-static/resources'
+          	option ubuspath '/ubus/'
+          	option pollinterval '5'
+
+          config internal 'languages'
+
+          config internal 'sauth'
+          	option sessionpath '/tmp/luci-sessions'
+          	option sessiontime '3600'
+
+          config internal 'ccache'
+          	option enable '1'
+
+          config internal 'themes'
+
+          config internal 'apply'
+          	option rollback '90'
+          	option holdoff '4'
+          	option timeout '5'
+          	option display '1.5'
+          LUCIEOF
+          echo "===== /etc/config/luci ====="
+          cat -A files/etc/config/luci
+
+      - name: 预置 apk 软件源
+        run: |
+          cd source
+          # 默认 distfeeds 指向 downloads.immortalwrt.org/snapshots，
+          # 其中 targets/rtl9617c 机型目录与 video feed 均返回 404，
+          # 会导致固件里 apk update 失败。这里固定为实测可达的通用源。
+          mkdir -p files/etc/apk/repositories.d
+          cat > files/etc/apk/repositories.d/distfeeds.list <<'APKEOF'
+          # ImmortalWrt mirror (Nanjing University), aarch64_cortex-a53.
+          # Backup mirror: https://mirrors.pku.edu.cn/immortalwrt/
+          # Device-specific (targets/rtl9617c) and video feeds return 404, excluded.
+          https://mirror.nju.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/base/packages.adb
+          https://mirror.nju.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/luci/packages.adb
+          https://mirror.nju.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/packages/packages.adb
+          https://mirror.nju.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/routing/packages.adb
+          https://mirror.nju.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/telephony/packages.adb
+          APKEOF
+          echo "===== distfeeds.list ====="
+          cat files/etc/apk/repositories.d/distfeeds.list
 
       - name: 预下载源码包
         run: |
