@@ -8,9 +8,13 @@ name: 在线编译 TYFZA1 2.5G 固件 (ImmortalWrt / RTL9617C)
 # 触发方式:
 #   1) Actions 页面手动 Run workflow（可自定义机型/附加包/Release 标签）
 #   2) git push 一个 v* 标签自动编译并发布 Release
+#   3) 每天 06:00（北京时间）定时编译并自动发布，版本号自动累加
 # ============================================================================
 
 on:
+  schedule:
+    # 每天 06:00 北京时间（UTC+8）→ GitHub cron 用 UTC，即前一日 22:00 UTC
+    - cron: '0 22 * * *'
   workflow_dispatch:
     inputs:
       profile:
@@ -68,15 +72,29 @@ jobs:
           CFG="${{ inputs.config_file || 'configs/tyfza1-2p5g.config' }}"
           EXTRA="${{ inputs.extra_packages || '' }}"
           TAG="${{ inputs.release_tag || github.ref_name }}"
+          EVENT="${{ github.event_name }}"
           # push tag 触发时 github.ref_name 就是 v* 标签
-          if [[ "${{ github.event_name }}" == "push" ]]; then
+          if [[ "$EVENT" == "push" ]]; then
             TAG="${{ github.ref_name }}"
+          fi
+          # 定时触发：自动检测已有 Release，版本号 patch 位 +1
+          if [[ "$EVENT" == "schedule" ]]; then
+            LAST=$(gh release list --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null \
+                   | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+            if [ -z "$LAST" ]; then
+              TAG="v1.0.0"
+            else
+              IFS='.' read -r MAJ MIN PAT <<< "${LAST#v}"
+              TAG="v${MAJ}.${MIN}.$((PAT + 1))"
+            fi
+            echo "::notice::定时构建，基于上一版本 ${LAST:-（无）}，本次版本号 ${TAG}"
           fi
           echo "profile=$PROFILE"   >> "$GITHUB_OUTPUT"
           echo "config=$CFG"        >> "$GITHUB_OUTPUT"
           echo "extra=$EXTRA"       >> "$GITHUB_OUTPUT"
           echo "tag=$TAG"           >> "$GITHUB_OUTPUT"
           echo "===== 构建参数 ====="
+          echo "触发方式: $EVENT"
           echo "机型: $PROFILE"
           echo "配置: $CFG"
           echo "附加包: ${EXTRA:-（无）}"
@@ -99,6 +117,24 @@ jobs:
           git clone --depth 1 --single-branch -b "$SOURCE_BRANCH" \
             "$SOURCE_REPO" source
           echo "源码 commit: $(git -C source rev-parse HEAD)"
+
+      - name: 去掉 SoC 温度 +12°C 校准补偿
+        run: |
+          cd source
+          # 机型 DTS 给片上温度传感器设了 deviation = 0xffffd120 (-12000 m°C)，
+          # 驱动执行 temp = raw - deviation，等效于原始读数 +12°C。
+          # 把该偏移改为 0，页面即显示传感器原始裸片温度（约比原来低 12°C）。
+          changed=0
+          while IFS= read -r f; do
+            sed -i 's/deviation = <0xffffd120>;/deviation = <0>;/' "$f"
+            echo "已处理: $f"
+            changed=1
+          done < <(grep -rl 'deviation = <0xffffd120>;' target/linux/rtl9617c/dts/ 2>/dev/null)
+          if [ "$changed" -eq 0 ]; then
+            echo "::warning::未找到 0xffffd120 校准值，上游可能已调整；温度维持默认"
+          fi
+          echo "===== 剩余 deviation 配置 ====="
+          grep -rn 'deviation' target/linux/rtl9617c/dts/ || true
 
       - name: 更新并安装 feeds
         run: |
@@ -212,6 +248,24 @@ jobs:
           APKEOF
           echo "===== distfeeds.list ====="
           cat files/etc/apk/repositories.d/distfeeds.list
+
+      - name: 状态页增加温度行（CPU / PON）
+        run: |
+          cd source
+          # 覆盖 luci-mod-status 的状态概览 JS，把温度行改为
+          # “CPU: xx°C, PON: xx°C”（标签: 值，逗号分隔），只列本机真实可读的温度：
+          #   CPU: luci.rtl9617c-system.status.temperature_mC / 1000
+          #   PON: luci.rtl9617c-pon.status.transceiver.temperature_raw (s16 / 256)
+          #   Wi-Fi: 该机 PCIe rtw89 卡无温度传感器，故不显示。
+          mkdir -p files/www/luci-static/resources/view/status/include
+          echo 'J3VzZSBzdHJpY3QnOwoncmVxdWlyZSBiYXNlY2xhc3MnOwoncmVxdWlyZSBmcyc7CidyZXF1aXJlIHJwYyc7CidyZXF1aXJlIHVjaSc7Cgp2YXIgY2FsbEdldFVuaXh0aW1lID0gcnBjLmRlY2xhcmUoewoJb2JqZWN0OiAnbHVjaScsCgltZXRob2Q6ICdnZXRVbml4dGltZScsCglleHBlY3Q6IHsgcmVzdWx0OiAwIH0KfSk7Cgp2YXIgY2FsbEx1Y2lWZXJzaW9uID0gcnBjLmRlY2xhcmUoewoJb2JqZWN0OiAnbHVjaScsCgltZXRob2Q6ICdnZXRWZXJzaW9uJwp9KTsKCnZhciBjYWxsU3lzdGVtQm9hcmQgPSBycGMuZGVjbGFyZSh7CglvYmplY3Q6ICdzeXN0ZW0nLAoJbWV0aG9kOiAnYm9hcmQnCn0pOwoKdmFyIGNhbGxTeXN0ZW1JbmZvID0gcnBjLmRlY2xhcmUoewoJb2JqZWN0OiAnc3lzdGVtJywKCW1ldGhvZDogJ2luZm8nCn0pOwoKdmFyIGNhbGxDUFVCZW5jaCA9IHJwYy5kZWNsYXJlKHsKCW9iamVjdDogJ2x1Y2knLAoJbWV0aG9kOiAnZ2V0Q1BVQmVuY2gnCn0pOwoKdmFyIGNhbGxDUFVJbmZvID0gcnBjLmRlY2xhcmUoewoJb2JqZWN0OiAnbHVjaScsCgltZXRob2Q6ICdnZXRDUFVJbmZvJwp9KTsKCnZhciBjYWxsQ1BVVXNhZ2UgPSBycGMuZGVjbGFyZSh7CglvYmplY3Q6ICdsdWNpJywKCW1ldGhvZDogJ2dldENQVVVzYWdlJwp9KTsKCi8qIFJUTDk2MTdDIFNvQyB0ZW1wZXJhdHVyZSAoY3B1LXRoZXJtYWwpIHZpYSB0aGUgUE9OIGFwcCdzIHJwY2QgYmFja2VuZCAqLwp2YXIgY2FsbFN5c3RlbVN0YXR1cyA9IHJwYy5kZWNsYXJlKHsKCW9iamVjdDogJ2x1Y2kucnRsOTYxN2Mtc3lzdGVtJywKCW1ldGhvZDogJ3N0YXR1cycsCglleHBlY3Q6IHsgJyc6IHt9IH0sCglyZWplY3Q6IHRydWUKfSk7CgovKiBQT04gb3B0aWNhbCBtb2R1bGUgdGVtcGVyYXR1cmUgKERETUksIEEyaCAweDYwLzB4NjEpICovCnZhciBjYWxsUG9uU3RhdHVzID0gcnBjLmRlY2xhcmUoewoJb2JqZWN0OiAnbHVjaS5ydGw5NjE3Yy1wb24nLAoJbWV0aG9kOiAnc3RhdHVzJywKCWV4cGVjdDogeyAnJzoge30gfSwKCXJlamVjdDogdHJ1ZQp9KTsKCmZ1bmN0aW9uIHMxNihyYXcpIHsKCXZhciBuID0gTnVtYmVyKHJhdyk7CglyZXR1cm4gaXNGaW5pdGUobikgJiYgKG4gJiAweDgwMDApID8gbiAtIDB4MTAwMDAgOiBuOwp9CgpyZXR1cm4gYmFzZWNsYXNzLmV4dGVuZCh7Cgl0aXRsZTogXygnU3lzdGVtJyksCgoJbG9hZDogZnVuY3Rpb24oKSB7CgkJcmV0dXJuIFByb21pc2UuYWxsKFsKCQkJTC5yZXNvbHZlRGVmYXVsdChjYWxsU3lzdGVtQm9hcmQoKSwge30pLAoJCQlMLnJlc29sdmVEZWZhdWx0KGNhbGxTeXN0ZW1JbmZvKCksIHt9KSwKCQkJTC5yZXNvbHZlRGVmYXVsdChjYWxsQ1BVQmVuY2goKSwge30pLAoJCQlMLnJlc29sdmVEZWZhdWx0KGNhbGxDUFVJbmZvKCksIHt9KSwKCQkJTC5yZXNvbHZlRGVmYXVsdChjYWxsQ1BVVXNhZ2UoKSwge30pLAoJCQlMLnJlc29sdmVEZWZhdWx0KGNhbGxMdWNpVmVyc2lvbigpLCB7IHJldmlzaW9uOiBfKCd1bmtub3duIHZlcnNpb24nKSwgYnJhbmNoOiAnTHVDSScgfSksCgkJCUwucmVzb2x2ZURlZmF1bHQoY2FsbEdldFVuaXh0aW1lKCksIDApLAoJCQlMLnJlc29sdmVEZWZhdWx0KGNhbGxTeXN0ZW1TdGF0dXMoKSwge30pLAoJCQlMLnJlc29sdmVEZWZhdWx0KGNhbGxQb25TdGF0dXMoKSwge30pLAoJCQl1Y2kubG9hZCgnc3lzdGVtJykKCQldKTsKCX0sCgoJcmVuZGVyOiBmdW5jdGlvbihkYXRhKSB7CgkJdmFyIGJvYXJkaW5mbyAgID0gZGF0YVswXSwKCQkgICAgc3lzdGVtaW5mbyAgPSBkYXRhWzFdLAoJCSAgICBjcHViZW5jaCAgICA9IGRhdGFbMl0sCgkJICAgIGNwdWluZm8gICAgID0gZGF0YVszXSwKCQkgICAgY3B1dXNhZ2UgICAgPSBkYXRhWzRdLAoJCSAgICBsdWNpdmVyc2lvbiA9IGRhdGFbNV0sCgkJICAgIHVuaXh0aW1lICAgID0gZGF0YVs2XSwKCQkgICAgaHdzdGF0dXMgICAgPSBkYXRhWzddIHx8IHt9LAoJCSAgICBwb25zdGF0dXMgICA9IGRhdGFbOF0gfHwge307CgoJCWx1Y2l2ZXJzaW9uID0gbHVjaXZlcnNpb24uYnJhbmNoICsgJyAnICsgbHVjaXZlcnNpb24ucmV2aXNpb247CgoJCXZhciBkYXRlc3RyID0gbnVsbDsKCgkJaWYgKHVuaXh0aW1lKSB7CgkJCXZhciBkYXRlID0gbmV3IERhdGUodW5peHRpbWUgKiAxMDAwKSwKCQkJCXpuID0gdWNpLmdldCgnc3lzdGVtJywgJ0BzeXN0ZW1bMF0nLCAnem9uZW5hbWUnKT8ucmVwbGFjZUFsbCgnICcsICdfJykgfHwgJ1VUQycsCgkJCQl0cyA9IHVjaS5nZXQoJ3N5c3RlbScsICdAc3lzdGVtWzBdJywgJ2Nsb2NrX3RpbWVzdHlsZScpIHx8IDAsCgkJCQloYyA9IHVjaS5nZXQoJ3N5c3RlbScsICdAc3lzdGVtWzBdJywgJ2Nsb2NrX2hvdXJjeWNsZScpIHx8IDA7CgoJCQlkYXRlc3RyID0gbmV3IEludGwuRGF0ZVRpbWVGb3JtYXQodW5kZWZpbmVkLCB7CgkJCQlkYXRlU3R5bGU6ICdtZWRpdW0nLAoJCQkJdGltZVN0eWxlOiAodHMgPT0gMCkgPyAnbG9uZycgOiAnZnVsbCcsCgkJCQlob3VyQ3ljbGU6IChoYyA9PSAwKSA/IHVuZGVmaW5lZCA6IGhjLAoJCQkJdGltZVpvbmU6IHpuCgkJCX0pLmZvcm1hdChkYXRlKTsKCQl9CgoJCS8qIFRlbXBlcmF0dXJlIHJvdzogb25seSBzb3VyY2VzIHRoaXMgYm9hcmQgYWN0dWFsbHkgZXhwb3Nlcy4KCQkgKiBDUFU6IGx1Y2kucnRsOTYxN2Mtc3lzdGVtLnN0YXR1cy50ZW1wZXJhdHVyZV9tQyAobWlsbGktZGVncmVlIEMpCgkJICogUE9OOiBsdWNpLnJ0bDk2MTdjLXBvbi5zdGF0dXMudHJhbnNjZWl2ZXIudGVtcGVyYXR1cmVfcmF3IChzMTYgLyAyNTYpCgkJICogV2ktRmkgaXMgYSBQQ0llIHJ0dzg5IGNhcmQgd2l0aCBubyB0aGVybWFsIHNlbnNvciBvbiB0aGlzIGJvYXJkLCBzbyBvbWl0dGVkLiAqLwoJCXZhciBjcHVUZW1wID0gaHdzdGF0dXMudGVtcGVyYXR1cmVfbUMgIT0gbnVsbAoJCQk/IChOdW1iZXIoaHdzdGF0dXMudGVtcGVyYXR1cmVfbUMpIC8gMTAwMCkudG9GaXhlZCgxKSArICfCsEMnCgkJCTogJ+KAlCc7CgkJdmFyIHRyYW5zY2VpdmVyID0gcG9uc3RhdHVzLnRyYW5zY2VpdmVyIHx8IHt9OwoJCXZhciBwb25SYXcgPSB0cmFuc2NlaXZlci50ZW1wZXJhdHVyZV9yYXc7CgkJdmFyIHBvblRlbXAgPSBwb25SYXcgIT0gbnVsbCAmJiBpc0Zpbml0ZShOdW1iZXIocG9uUmF3KSkKCQkJPyAoczE2KHBvblJhdykgLyAyNTYpLnRvRml4ZWQoMSkgKyAnwrBDJwoJCQk6ICfigJQnOwoJCXZhciB0ZW1wUm93ID0gJ0NQVTogJyArIGNwdVRlbXAgKyAnLCBQT046ICcgKyBwb25UZW1wOwoKCQl2YXIgZmllbGRzID0gWwoJCQlfKCdIb3N0bmFtZScpLCAgICAgICAgIGJvYXJkaW5mby5ob3N0bmFtZSwKCQkJXygnTW9kZWwnKSwgICAgICAgICAgICBib2FyZGluZm8ubW9kZWwgKyAoY3B1YmVuY2guY3B1YmVuY2ggfHwgJycpLAoJCQlfKCdBcmNoaXRlY3R1cmUnKSwgICAgIGNwdWluZm8uY3B1aW5mbyB8fCBib2FyZGluZm8uc3lzdGVtLAoJCQlfKCdUYXJnZXQgUGxhdGZvcm0nKSwgIChMLmlzT2JqZWN0KGJvYXJkaW5mby5yZWxlYXNlKSA/IGJvYXJkaW5mby5yZWxlYXNlLnRhcmdldCA6ICcnKSwKCQkJXygnRmlybXdhcmUgVmVyc2lvbicpLCAoTC5pc09iamVjdChib2FyZGluZm8ucmVsZWFzZSkgPyBib2FyZGluZm8ucmVsZWFzZS5kZXNjcmlwdGlvbiArICcgLyAnIDogJycpICsgKGx1Y2l2ZXJzaW9uIHx8ICcnKSwKCQkJXygnS2VybmVsIFZlcnNpb24nKSwgICBib2FyZGluZm8ua2VybmVsLAoJCQlfKCdMb2NhbCBUaW1lJyksICAgICAgIGRhdGVzdHIsCgkJCV8oJ1VwdGltZScpLCAgICAgICAgICAgc3lzdGVtaW5mby51cHRpbWUgPyAnJXQnLmZvcm1hdChzeXN0ZW1pbmZvLnVwdGltZSkgOiBudWxsLAoJCQlfKCdMb2FkIEF2ZXJhZ2UnKSwgICAgIEFycmF5LmlzQXJyYXkoc3lzdGVtaW5mby5sb2FkKSA/ICclLjJmLCAlLjJmLCAlLjJmJy5mb3JtYXQoCgkJCQlzeXN0ZW1pbmZvLmxvYWRbMF0gLyA2NTUzNS4wLAoJCQkJc3lzdGVtaW5mby5sb2FkWzFdIC8gNjU1MzUuMCwKCQkJCXN5c3RlbWluZm8ubG9hZFsyXSAvIDY1NTM1LjAKCQkJKSA6IG51bGwsCgkJCV8oJ0NQVSB1c2FnZSAoJSknKSwgICAgY3B1dXNhZ2UuY3B1dXNhZ2UsCgkJCV8oJ1RlbXBlcmF0dXJlJyksICAgICAgdGVtcFJvdwoJCV07CgoJCXZhciB0YWJsZSA9IEUoJ3RhYmxlJywgeyAnY2xhc3MnOiAndGFibGUnIH0pOwoKCQlmb3IgKHZhciBpID0gMDsgaSA8IGZpZWxkcy5sZW5ndGg7IGkgKz0gMikgewoJCQl0YWJsZS5hcHBlbmRDaGlsZChFKCd0cicsIHsgJ2NsYXNzJzogJ3RyJyB9LCBbCgkJCQlFKCd0ZCcsIHsgJ2NsYXNzJzogJ3RkIGxlZnQnLCAnd2lkdGgnOiAnMzMlJyB9LCBbIGZpZWxkc1tpXSBdKSwKCQkJCUUoJ3RkJywgeyAnY2xhc3MnOiAndGQgbGVmdCcgfSwgWyAoZmllbGRzW2kgKyAxXSAhPSBudWxsKSA/IGZpZWxkc1tpICsgMV0gOiAnPycgXSkKCQkJXSkpOwoJCX0KCgkJcmV0dXJuIHRhYmxlOwoJfQp9KTsK' | base64 -d > files/www/luci-static/resources/view/status/include/10_system.js
+          # 补授权：允许状态概览页读取 CPU / PON 温度 ubus 方法
+          mkdir -p files/usr/share/rpcd/acl.d
+          echo 'ewogICJsdWNpLW1vZC1zdGF0dXMtdGVtcGVyYXR1cmUtcm93IjogewogICAgImRlc2NyaXB0aW9uIjogIkFsbG93IEx1Q0kgc3RhdHVzIG92ZXJ2aWV3IHRvIHJlYWQgUlRMOTYxN0MgU29DIGFuZCBQT04gb3B0aWNhbCB0ZW1wZXJhdHVyZXMiLAogICAgInJlYWQiOiB7CiAgICAgICJ1YnVzIjogewogICAgICAgICJsdWNpLnJ0bDk2MTdjLXN5c3RlbSI6IFsgInN0YXR1cyIgXSwKICAgICAgICAibHVjaS5ydGw5NjE3Yy1wb24iOiBbICJzdGF0dXMiIF0KICAgICAgfQogICAgfQogIH0KfQo=' | base64 -d > files/usr/share/rpcd/acl.d/luci-mod-status-temperature-row.json
+          echo "===== 10_system.js 语法自检 ====="
+          node --check files/www/luci-static/resources/view/status/include/10_system.js
+          echo "===== 温度行已注入 ====="
+          grep -n 'CPU: ' files/www/luci-static/resources/view/status/include/10_system.js
 
       - name: 预下载源码包
         run: |
