@@ -118,6 +118,13 @@ jobs:
             "$SOURCE_REPO" source
           echo "源码 commit: $(git -C source rev-parse HEAD)"
 
+      - name: 去掉 SoC 温度 +12°C 校准补偿
+        run: |
+          cd source
+          while IFS= read -r f; do
+            sed -i 's/deviation = <0xffffd120>;/deviation = <0>;/' "$f"
+          done < <(grep -rl 'deviation = <0xffffd120>;' target/linux/rtl9617c/dts/ 2>/dev/null)
+
       - name: 更新并安装 feeds
         run: |
           cd source
