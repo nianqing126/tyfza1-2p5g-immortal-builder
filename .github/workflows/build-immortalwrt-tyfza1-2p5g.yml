@@ -151,11 +151,12 @@ jobs:
           # 校验机型确实被选中，防止 defconfig 回落到默认机型
           grep -q "CONFIG_TARGET_rtl9617c_generic_DEVICE_${PROFILE}=y" .config \
             || { echo "::error::机型 $PROFILE 未被选中，请检查 config seed"; exit 1; }
-          # 校验中文语言包确实被选中（2026-12-07 上游重构后不再内置，必须由 seed 声明）
-          # 当前 luci feed 语言包符号后缀为 zh_Hans（luci.mk 自动生成，po/zh_Hans）
-          grep -q "CONFIG_PACKAGE_luci-i18n-base-zh_Hans=y" .config \
-            || { echo "::error::中文语言包 luci-i18n-base-zh_Hans 未被选中，固件将只有英文，请检查 config seed 的包名后缀（应为 zh_Hans，不是 zh-cn）"; exit 1; }
-          echo "中文语言包已确认被选中"
+          # 校验中文语言开关（2026-12-07 上游重构后语言包不再内置）
+          # 语言包 luci-i18n-*-zh-cn 是 HIDDEN 包，不会写进 .config，
+          # 它由 CONFIG_LUCI_LANG_zh_Hans 统一控制，故校验这个开关。
+          grep -q "CONFIG_LUCI_LANG_zh_Hans=y" .config \
+            || { echo "::error::中文语言开关 LUCI_LANG_zh_Hans 未被选中，固件将只有英文，请在 config seed 中写入 CONFIG_LUCI_LANG_zh_Hans=y"; exit 1; }
+          echo "中文语言开关已确认被选中，语言包将随 DEFAULT 自动纳入"
 
       - name: 预置 LuCI 默认语言为中文
         run: |
