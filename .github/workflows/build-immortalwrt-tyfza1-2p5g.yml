@@ -152,8 +152,9 @@ jobs:
           grep -q "CONFIG_TARGET_rtl9617c_generic_DEVICE_${PROFILE}=y" .config \
             || { echo "::error::机型 $PROFILE 未被选中，请检查 config seed"; exit 1; }
           # 校验中文语言包确实被选中（2026-12-07 上游重构后不再内置，必须由 seed 声明）
-          grep -q "CONFIG_PACKAGE_luci-i18n-base-zh-cn=y" .config \
-            || { echo "::error::中文语言包 luci-i18n-base-zh-cn 未被选中，固件将只有英文，请检查 config seed"; exit 1; }
+          # 当前 luci feed 语言包符号后缀为 zh_Hans（luci.mk 自动生成，po/zh_Hans）
+          grep -q "CONFIG_PACKAGE_luci-i18n-base-zh_Hans=y" .config \
+            || { echo "::error::中文语言包 luci-i18n-base-zh_Hans 未被选中，固件将只有英文，请检查 config seed 的包名后缀（应为 zh_Hans，不是 zh-cn）"; exit 1; }
           echo "中文语言包已确认被选中"
 
       - name: 预置 LuCI 默认语言为中文
