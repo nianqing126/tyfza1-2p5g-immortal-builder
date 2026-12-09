@@ -161,16 +161,20 @@ jobs:
       - name: 预置 LuCI 默认语言为中文
         run: |
           cd source
-          # files/ 目录会在编译时覆盖进 rootfs，设默认 lang 为 zh-cn，
-          # 这样首次打开管理页就是中文，无需在界面里手动切换。
-          # 下面用 printf 逐行写入，避免 heredoc 在 YAML 里的缩进问题。
-          mkdir -p files/etc/config
+          # 关键：绝不能直接写 files/etc/config/luci 覆盖系统默认配置！
+          # 默认 luci 配置含 resourcebase / ubuspath / sauth 等前端必需字段，
+          # 若被只有 lang 的文件覆盖，LuCI 会一直卡在"加载视图中"。
+          # 正确做法：用 uci-defaults 脚本，首次启动时只改 lang，其他字段保持默认。
+          mkdir -p files/etc/uci-defaults
           printf '%s\n' \
-            "config core 'main'" \
-            "	option lang 'zh-cn'" \
-            > files/etc/config/luci
-          echo "===== /etc/config/luci ====="
-          cat -A files/etc/config/luci
+            '#!/bin/sh' \
+            "uci -q set luci.main.lang='zh-cn'" \
+            'uci commit luci' \
+            'exit 0' \
+            > files/etc/uci-defaults/99-luci-lang-zh-cn
+          chmod +x files/etc/uci-defaults/99-luci-lang-zh-cn
+          echo "===== uci-defaults 脚本 ====="
+          cat files/etc/uci-defaults/99-luci-lang-zh-cn
 
       - name: 预下载源码包
         run: |
