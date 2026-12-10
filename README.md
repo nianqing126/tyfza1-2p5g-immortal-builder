@@ -159,8 +159,8 @@ JOBS=4 PROFILE=youhua_pt1500_h10_2p5g bash scripts/build.sh
 
 | 文件 | 改动 |
 | --- | --- |
-| `configs/tyfza1-2p5g.config` | 补全 6 个中文语言包 + 3 个机型 LuCI 应用（PON / QoS v2 / PE）及其汉化，并更新过时注释 |
-| `.github/workflows/build-immortalwrt-tyfza1-2p5g.yml` | 新增「中文包选中校验」和「预置默认语言为中文」两个步骤 |
+| `configs/tyfza1-2p5g.config` | 用 `CONFIG_LUCI_LANG_zh_Hans=y` 打开中文，并保留机型 LuCI 应用 |
+| `.github/workflows/build-immortalwrt-tyfza1-2p5g.yml` | 校验改为检查 `CONFIG_LUCI_LANG_zh_Hans`，并保留「预置默认语言为中文」步骤 |
 
 ### 使用方法
 
@@ -168,10 +168,42 @@ JOBS=4 PROFILE=youhua_pt1500_h10_2p5g bash scripts/build.sh
 
 两个修复点：
 
-1. **config 补全（根本修复）**：显式声明所有中文包，这样上游 Makefile 再怎么改都不影响汉化。多补的 `luci-app-rtl9617c-pon/qos-v2/pe` 是汉化包依赖的机型应用，之前由源码内置、现在必须一起声明。
-2. **预置默认语言（体验修复）**：向 `source/files/etc/config/luci` 写入 `option lang 'zh-cn'` 打进 rootfs，首次打开管理页即为中文，无需手动切换。若希望保留手动选语言的自由，删掉工作流里的「预置 LuCI 默认语言为中文」步骤即可。
+1. **中文开关（根本修复）**：在 config seed 写 `CONFIG_LUCI_LANG_zh_Hans=y`。简体中文包（`luci-i18n-*-zh-cn`）是 HIDDEN 包，直接写 `CONFIG_PACKAGE_luci-i18n-base-zh-cn=y` 或 `...-zh_Hans=y` 都会被 `make defconfig` 丢弃；它们由语言开关统一控制（经 Actions 同款源码实测确认）。打开后 base / firewall / package-manager 及机型应用（pon / qos-v2 / pe）的中文包自动纳入。机型应用本体 `luci-app-rtl9617c-pon/qos-v2/pe` 也一并声明。
 
-> 本次修改**不影响 OpenWrt 编译链路**：那条链路使用独立的 `build-openwrt-tyfza1-2p5g.yml`、`configs/tyfza1-2p5g-openwrt.config`、`source-openwrt` 目录和缓存，均未改动。
+   上游 `default-settings/Makefile` 依赖旧名 `luci-i18n-base-zh-cn` 产生的 `does not exist` 警告属上游瑕疵，可忽略。
+2. **预置默认语言（体验修复）**：编译时就写入一份**完整的** `/etc/config/luci`（`files/etc/config/luci`），`lang` 设为 `zh-cn`、`mediaurlbase` 指向 argon，其余字段与系统默认一致，刷机后管理页直接是中文，无需 SSH 手动修复。**注意**：配置必须完整——2026-12-09 曾因只写 `lang` 两行覆盖默认配置、丢掉 `resourcebase` / `ubuspath` / `sauth` 等字段导致 LuCI 卡在「加载视图中」，现已写入完整版并本地验证。若希望保留手动选语言的自由，删掉工作流里的「预置 LuCI 默认语言为中文」步骤即可。
+
+> 上面这些**中文语言包修复只针对 ImmortalWrt 链路**；OpenWrt 链路使用独立的 `build-openwrt-tyfza1-2p5g.yml`、`configs/tyfza1-2p5g-openwrt.config`、`source-openwrt` 目录和缓存，中文部分不受影响。本次另按需给 OpenWrt 链路补充了定时编译与温度显示，详见「七、OpenWrt 链路同步修改」。
+
+### 附：本工作流相对原版的其他改动
+
+除中文修复外，当前工作流还包含（均在 `.github/workflows/build-immortalwrt-tyfza1-2p5g.yml`）：
+
+- **apk 软件源**：编译时写入南京大学镜像的 `/etc/apk/repositories.d/distfeeds.list`（base / luci / packages / routing / telephony），去掉官方源中 404 的机型源与 video 源，修复 `apk update` 失败。
+- **每日自动编译**：cron `0 22 * * *`（UTC）= 每天 06:00 北京时间，拉取最新源码编译。
+- **版本号累加**：定时构建自动读取已有 Release 的最大语义版本 `vX.Y.Z`，patch 位 +1 后发版；无 Release 则从 `v1.0.0` 起。
+- **去掉 SoC 温度校准补偿（+12°C / +7°C）**：DTS 给温度传感器设了负 `deviation`，驱动算 `temp = raw - deviation`，等效在裸片读数上叠加一个正补偿，补偿值随上游版本变化：
+  - 旧版 master：`deviation = 0xffffd120`（-12000 m°C）→ 显示 = 裸片 **+12°C**。
+  - **2026-12-09 新版 master（commit `803c27b`）**：`deviation = 0xffffe4a8`（-7000 m°C）→ 显示 = 裸片 **+7°C**。曾因工作流只匹配旧值 `0xffffd120`，新版上匹配失败、补偿没去掉，页面仍偏高（如显示 63.6°C，实际裸片约 56.6°C）。
+  - 现工作流用正则匹配 TYFZA1 两份 DTS 里的任意负值 deviation 并统一改为 `<0>`，两种版本都能去掉补偿，页面显示传感器原始裸片温度。PT1570 的正值 `5000` 不受影响。想恢复官方带补偿数值，删掉「去掉 SoC 温度校准补偿」步骤即可。
+- **状态页温度行改为 CPU / PON 双温度（2026-12-09 晚新增）**：把「状态 → 概览」的「Temperature」行显示为 `CPU: 56.1°C, PON: 47.4°C`（标签: 值、逗号分隔，与截图风格一致）。编译时以 base64 内嵌写入完整 `10_system.js`（覆盖 luci-mod-status 状态视图）+ rpcd ACL（`luci-mod-status-temperature-row.json`）。CPU 温度取 `luci.rtl9617c-system.status.temperature_mC`÷1000；PON 温度取 `luci.rtl9617c-pon.status.transceiver.temperature_raw`（有符号 16 位÷256，依赖光模块 DDMI，不支持时显示 `—`）。**没有 Wi-Fi 温度**：本机 Wi-Fi 是 PCIe 外挂 Realtek rtw89（8852CE + 8192XBE），无 thermal zone / 温度 sysfs，读不到；截图里的 Wi-Fi 温度来自另一款 Airoha/an7581 机型。只改这一行，其余字段保持原版；不需要可删掉「状态页增加温度行」步骤。本地已用 `node --check` 校验 JS 语法并验证内嵌 base64 解码与源文件逐字节一致。
+
+## 七、OpenWrt 链路同步修改（2026-12-10 新增）
+
+参照 ImmortalWrt 版，给 OpenWrt 编译链路（`build-openwrt-tyfza1-2p5g.yml`）补齐两项功能。经核对 OpenWrt 源码（`lyq1996/rtl9617c-openwrt`，refactor 分支）与 ImmortalWrt 使用**相同的温度数据源**（DTS deviation `0xffffe4a8`、rpcd 后端 `luci.rtl9617c-system` / `luci.rtl9617c-pon`），故直接移植：
+
+| 改动 | 说明 |
+| --- | --- |
+| **每日定时编译** | 新增 `schedule`，cron `15 22 * * *`（UTC）= 每天 **06:15 北京时间**。刻意与 ImmortalWrt 版（06:00）错开 15 分钟，避免两个编译任务同时抢占 runner 资源。 |
+| **版本号累加** | 定时构建读取已有 **`ow-vX.Y.Z`** 前缀 Release 的最大语义版本，patch 位 +1 作为新版本（`ow-v1.0.3`→`ow-v1.0.4`）；无 Release 则从 `ow-v1.0.0` 起。与 ImmortalWrt 的 `v*` 系列互不影响。 |
+| **去温度校准补偿** | 拉取源码后把 TYFZA1 两份 DTS 的负值 deviation（`0xffffd120` / `0xffffe4a8`）用正则统一改为 `<0>`，页面显示真实裸片温度（低约 7~12°C）。路径为 `source-openwrt`，PT1570 正值 `5000` 不受影响。 |
+| **状态页 CPU / PON 温度行** | 复用与 ImmortalWrt 版完全相同的内嵌 `10_system.js` + rpcd ACL（base64），显示 `CPU: xx°C, PON: xx°C`。无 Wi-Fi 温度原因同上。 |
+
+**两条链路仍然相互隔离**：源码目录（`source` vs `source-openwrt`）、缓存 key、并发组、产物名、Release 标签前缀（`v*` vs `ow-v*`）、触发时刻（06:00 vs 06:15）均不同，互不干扰。
+
+**需要替换的文件**：仅 `.github/workflows/build-openwrt-tyfza1-2p5g.yml`（OpenWrt 的 config 未改）。也可用 `patches/03-openwrt-schedule-temp.patch` 执行 `git apply` 一次性应用。本地已校验 YAML 可解析、内嵌 JS 语法正确、base64 解码与源文件逐字节一致、patch 应用后与原文件完全一致。
+
+> 关于 GitHub 定时任务：configured 的 cron 不保证准点，平台高负载时会延迟甚至跳过首个周期；新配置推送后通常要 1–2 天稳定。若长时间不触发，去 Actions 页面确认工作流未被暂停（免费账号 60 天无 commit 会自动暂停定时任务）。
 
 刷机时请用 `sysupgrade -n` 清空旧配置，避免残留的英文语言设置；刷机前务必备份原厂分区（见「四、刷机须知」）。
 
